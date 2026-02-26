@@ -1,20 +1,21 @@
 # ============================================================
-# Lightweight 4-step travel demand model (R)
-# TAZs: Census tracts
-# Trip gen: ACS households + LEHD/LODES WAC jobs
-# Trip dist: gravity (exp impedance on free-flow skim)
-# Mode choice: auto only
-# Assignment: stochastic (NOT all-or-nothing) using
-#             Monte Carlo stochastic shortest paths (positive weights)
-#             + MSA + BPR
-# Network: OSM major roads only
+# Lightweight 4-step travel demand model (R) — FULL DODGR VERSION
+# - LOCAL PBF: C:/Users/S152973/Downloads/norcal-260224.osm.pbf
+# - TAZs: Census tracts
+# - Trip gen: ACS households + LEHD/LODES WAC jobs
+# - Trip dist: gravity (exp impedance on auto skim)
+# - Mode choice: auto only
+# - Assignment: NOT all-or-nothing (stochastic/dispersed) + MSA + BPR
+# - Network: OSM lines from osmextract, then proper noding + routing via dodgr
 # ============================================================
 
 # ---- packages ----
 pkgs <- c(
-  "sf", "dplyr", "tidyr", "purrr", "stringr", "units",
-  "tigris", "tidycensus", "lehdr", "osmdata",
-  "igraph", "data.table"
+  "sf", "dplyr", "tidyr", "stringr",
+  "tigris", "tidycensus", "lehdr",
+  "osmextract",
+  "dodgr",
+  "data.table"
 )
 to_install <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
 if (length(to_install) > 0) install.packages(to_install)
@@ -23,44 +24,51 @@ invisible(lapply(pkgs, library, character.only = TRUE))
 options(tigris_use_cache = TRUE)
 sf::sf_use_s2(FALSE)
 
-`%||%` <- function(a, b) if (!is.null(a)) a else b
+`%||%` <- function(x, y) if (!is.null(x)) x else y
 
 # ============================================================
 # 0) USER INPUTS
 # ============================================================
 
-# Geography (start small: one county)
 state_abbr  <- "CA"
-county_name <- "Tulare"
+county_name <- "Lake"
 
-# Data years
 acs_year   <- 2023
-lodes_year <- 2021  # adjust if unavailable for your state/year
+lodes_year <- 2021
 
-# Census API key (run once per machine)
-# tidycensus::census_api_key("YOUR_KEY_HERE", install = TRUE, overwrite = TRUE)
-
-# Trip generation (toy defaults)
-trips_per_hh <- 3.0  # daily productions per household (simple)
+trips_per_hh <- 3.0
 attr_balancing <- TRUE
 
-# Gravity / friction
-lambda <- 0.08  # 1/min
-
-# OSM major roads
-major_highways <- c("motorway", "trunk", "primary", "secondary")
+# Gravity impedance: exp(-lambda * minutes)
+lambda <- 0.08
+skim_max_minutes <- 90
 
 # BPR
 bpr_alpha <- 0.15
 bpr_beta  <- 4
 
 # Assignment controls
-msa_iters <- 7                 # iterations
-theta     <- 0.12               # higher => less randomness
-mc_draws  <- 6                  # stochastic shortest-path draws per OD per iter
-skim_max_minutes <- 30          # ignore OD pairs with skim > this
-min_speed_kmh <- 5              # avoid divide-by-zero
-min_weight_min <- 1e-3          # ensure strictly positive weights
+msa_iters <- 5
+# dispersed routing controls (NOT all-or-nothing)
+# increasing "dispersion" spreads flow across more alternatives.
+# Start small and increase if too peaky.
+dispersion <- 0.20
+
+# Local PBF (required)
+local_pbf <- "C:/Users/S152973/Downloads/norcal-260224.osm.pbf"
+
+# If oe_get_network fails or returns non-sf, we fall back to GPKG lines.
+fallback_gpkg <- file.path(dirname(local_pbf), "norcal-260224_lines.gpkg")
+fallback_layer <- "lines" # if this differs on your machine, run sf::st_layers(fallback_gpkg)
+
+# Road classes to keep (start broad to avoid disconnects)
+highway_keep <- c(
+  "motorway","motorway_link",
+  "trunk","trunk_link",
+  "primary","primary_link",
+  "secondary","secondary_link",
+  "tertiary","tertiary_link"
+)
 
 set.seed(1)
 
@@ -71,31 +79,23 @@ set.seed(1)
 parse_num <- function(x) suppressWarnings(as.numeric(stringr::str_extract(x, "[0-9]+")))
 mph_to_kmh <- function(mph) mph * 1.60934
 
-speed_kmh_default <- function(hwy) {
-  dplyr::case_when(
-    hwy == "motorway"  ~ 105,
-    hwy == "trunk"     ~ 90,
-    hwy == "primary"   ~ 70,
-    hwy == "secondary" ~ 55,
-    hwy == "tertiary"  ~ 40,
-    TRUE ~ 35
-  )
-}
-
+# Defaults for capacity and lanes if missing
 lanes_default <- function(hwy) {
   dplyr::case_when(
-    hwy %in% c("motorway", "trunk") ~ 3,
-    hwy == "primary"               ~ 2,
-    TRUE                           ~ 1
+    hwy %in% c("motorway","trunk") ~ 3,
+    hwy %in% c("primary","secondary") ~ 2,
+    hwy %in% c("motorway_link","trunk_link","primary_link","secondary_link") ~ 1,
+    TRUE ~ 1
   )
 }
 
 cap_per_lane_vph <- function(hwy) {
   dplyr::case_when(
-    hwy %in% c("motorway", "trunk") ~ 2000,
-    hwy == "primary"               ~ 1600,
-    hwy == "secondary"             ~ 1200,
-    TRUE                           ~ 900
+    hwy %in% c("motorway","trunk") ~ 2000,
+    hwy %in% c("primary")          ~ 1600,
+    hwy %in% c("secondary")        ~ 1200,
+    hwy %in% c("tertiary")         ~ 1000,
+    TRUE ~ 900
   )
 }
 
@@ -103,8 +103,10 @@ bpr_time <- function(t0, v, cap, alpha = bpr_alpha, beta = bpr_beta) {
   t0 * (1 + alpha * (pmax(v, 0) / pmax(cap, 1e-6))^beta)
 }
 
+has_sfc <- function(x) inherits(x, "sf") && any(vapply(x, inherits, logical(1), "sfc"))
+
 # ============================================================
-# 1) BUILD TAZs (tracts)
+# 1) TAZs: Census tracts
 # ============================================================
 
 tracts_sf <- tigris::tracts(
@@ -117,24 +119,15 @@ tracts_sf <- tigris::tracts(
   st_transform(4326) %>%
   dplyr::select(GEOID, NAME, geometry)
 
-centroids <- tracts_sf %>%
-  st_centroid() %>%
-  dplyr::select(GEOID) %>%
-  dplyr::mutate(
-    x = st_coordinates(geometry)[, 1],
-    y = st_coordinates(geometry)[, 2]
-  ) %>%
-  st_drop_geometry()
+centroids_sf <- tracts_sf %>% st_centroid() %>% dplyr::select(GEOID, geometry)
 
 # ============================================================
-# 2) TRIP GENERATION: ACS households + LODES WAC jobs
+# 2) Trip generation: ACS households + LODES WAC jobs
 # ============================================================
-
-acs_vars <- c(hh = "B11001_001") # total households
 
 hh_df <- tidycensus::get_acs(
   geography = "tract",
-  variables = acs_vars,
+  variables = c(hh = "B11001_001"),
   year      = acs_year,
   state     = state_abbr,
   county    = county_name,
@@ -147,16 +140,15 @@ wac <- lehdr::grab_lodes(
   state      = state_abbr,
   year       = lodes_year,
   lodes_type = "wac",
-  job_type   = "JT00",   # all jobs
-  segment    = "S000",   # all sectors
+  job_type   = "JT00",
+  segment    = "S000",
   agg_geo    = "tract"
 )
 
-wac_cols <- names(wac)
 tract_col <- dplyr::case_when(
-  "w_tract" %in% wac_cols ~ "w_tract",
-  "h_tract" %in% wac_cols ~ "h_tract",
-  "tract"   %in% wac_cols ~ "tract",
+  "w_tract" %in% names(wac) ~ "w_tract",
+  "h_tract" %in% names(wac) ~ "h_tract",
+  "tract"   %in% names(wac) ~ "tract",
   TRUE ~ NA_character_
 )
 if (is.na(tract_col)) stop("Couldn't find tract id column in WAC output. Check names(wac).")
@@ -177,162 +169,141 @@ taz <- tracts_sf %>%
     A = jobs
   )
 
-if (attr_balancing) {
-  if (sum(taz$A) > 0) taz$A <- taz$A * (sum(taz$P) / sum(taz$A))
+if (attr_balancing && sum(taz$A) > 0) {
+  taz$A <- taz$A * (sum(taz$P) / sum(taz$A))
 }
 
 # ============================================================
-# 3) ROAD NETWORK (OSM major roads) -> simple directed graph
+# 3) Road lines from LOCAL PBF (osmextract) -> dodgr graph
 # ============================================================
 
-bbox <- st_bbox(tracts_sf)
+if (!file.exists(local_pbf)) stop(paste0("Missing local PBF: ", local_pbf))
 
-q <- osmdata::opq(bbox = bbox) %>%
-  osmdata::add_osm_feature(key = "highway", value = major_highways)
+boundary <- sf::st_union(sf::st_make_valid(tracts_sf)) %>% sf::st_transform(4326)
 
-osm <- osmdata::osmdata_sf(q)
-
-roads <- osm$osm_lines
-if (is.null(roads) || nrow(roads) == 0) stop("No OSM roads returned. Try expanding bbox or changing highway filter.")
-
-roads <- roads %>%
-  dplyr::filter(.data$highway %in% major_highways) %>%
-  st_transform(3857) %>%
-  dplyr::mutate(
-    length_m  = as.numeric(st_length(geometry)),
-    length_km = length_m / 1000
-  ) %>%
-  dplyr::mutate(
-    lanes = dplyr::coalesce(parse_num(.data$lanes), lanes_default(.data$highway)),
-    speed_kmh = dplyr::case_when(
-      "maxspeed" %in% names(.) & !is.na(parse_num(.data$maxspeed)) &
-        (stringr::str_detect(.data$maxspeed, "mph") | parse_num(.data$maxspeed) <= 85) ~
-        mph_to_kmh(parse_num(.data$maxspeed)),
-      "maxspeed" %in% names(.) & !is.na(parse_num(.data$maxspeed)) ~
-        parse_num(.data$maxspeed),
-      TRUE ~ speed_kmh_default(.data$highway)
-    ),
-    t0_min = (length_km / pmax(speed_kmh, min_speed_kmh)) * 60,
-    cap_vph = lanes * cap_per_lane_vph(.data$highway)
-  )
-
-# ---- endpoints -> nodes (lightweight topology) ----
-get_endpoints <- function(lines_sf) {
-  coords <- st_coordinates(lines_sf)
-  dt <- data.table::as.data.table(coords)
-  dt[, idx := seq_len(.N), by = .(L1)]
-  dt[, n := .N, by = .(L1)]
-  dt[idx %in% c(1, n), .(L1, X, Y, idx)]
-}
-
-ends <- get_endpoints(roads)
-
-# snap coords to reduce duplicates; tweak rounding if disconnected/overmerged
-ends[, Xr := round(X, 1)]
-ends[, Yr := round(Y, 1)]
-nodes <- unique(ends[, .(Xr, Yr)])
-nodes[, node_id := .I]
-
-ends <- merge(ends, nodes, by = c("Xr", "Yr"))
-edge_nodes <- ends[order(L1, idx), .(from = node_id[1], to = node_id[.N]), by = L1]
-
-roads_dt <- data.table::as.data.table(roads)
-roads_dt[, road_row := .I]
-edge_nodes[, road_row := L1]
-
-edges <- merge(
-  edge_nodes[, .(road_row, from, to)],
-  roads_dt[, .(road_row, highway, t0_min, cap_vph)],
-  by = "road_row",
-  all.x = TRUE
-)
-
-# assume bidirectional (lightweight)
-edges_dir <- rbind(
-  edges[, .(from, to, highway, t0_min, cap_vph)],
-  edges[, .(from = to, to = from, highway, t0_min, cap_vph)]
-)
-
-# ---- de-duplicate parallel edges (fixes "condition has length > 1") ----
-edges_dir_dt <- data.table::as.data.table(edges_dir)
-edges_dir_dt <- edges_dir_dt[
-  ,
-  .(
-    highway = highway[which.min(t0_min)],
-    t0_min  = min(t0_min, na.rm = TRUE),
-    cap_vph = sum(cap_vph, na.rm = TRUE)
+roads_sf <- tryCatch(
+  osmextract::oe_get_network(
+    place = boundary,
+    file  = local_pbf,
+    mode  = "driving",
+    boundary = boundary,
+    quiet = FALSE
   ),
-  by = .(from, to)
-]
-edges_dir <- as.data.frame(edges_dir_dt)
-
-# build igraph
-g_ig <- igraph::graph_from_data_frame(
-  edges_dir,
-  directed = TRUE,
-  vertices = nodes[, .(node_id)]
+  error = function(e) NULL
 )
-E(g_ig)$t0_min  <- edges_dir$t0_min
-E(g_ig)$cap_vph <- edges_dir$cap_vph
-E(g_ig)$time    <- edges_dir$t0_min  # current time weight (updated during assignment)
-V(g_ig)$name <- as.character(V(g_ig)$name)
 
-# edge lookup (from,to) -> row index in edges_dir (now unique)
-edge_key <- data.table::data.table(from = edges_dir$from, to = edges_dir$to, eidx = seq_len(nrow(edges_dir)))
-data.table::setkey(edge_key, from, to)
-
-# ============================================================
-# 4) SNAP TRACT CENTROIDS TO NETWORK + BUILD FREE-FLOW SKIMS
-# ============================================================
-
-nodes_sf <- sf::st_as_sf(nodes, coords = c("Xr", "Yr"), crs = 3857)
-cent_sf  <- st_as_sf(centroids, coords = c("x", "y"), crs = 4326) %>% st_transform(3857)
-
-nearest_node <- function(pt, nodes_sf, nodes_tbl) {
-  idx <- st_nearest_feature(pt, nodes_sf)
-  nodes_tbl$node_id[idx]
+if (is.null(roads_sf) || !has_sfc(roads_sf)) {
+  message("oe_get_network failed or returned non-sf. Falling back to oe_vectortranslate() -> GPKG -> st_read(lines).")
+  
+  if (!file.exists(fallback_gpkg)) {
+    gpkg_out <- osmextract::oe_vectortranslate(file = local_pbf, boundary = boundary, quiet = FALSE)
+    if (!is.null(gpkg_out) && file.exists(gpkg_out)) {
+      file.copy(gpkg_out, fallback_gpkg, overwrite = TRUE)
+    }
+  }
+  
+  roads_sf <- sf::st_read(fallback_gpkg, layer = fallback_layer, quiet = TRUE)
+  if (!has_sfc(roads_sf)) stop("Fallback st_read() produced no geometry. Run st_layers(fallback_gpkg) and set fallback_layer.")
 }
 
-centroids$node_id <- vapply(
-  seq_len(nrow(cent_sf)),
-  function(i) nearest_node(cent_sf[i, ], nodes_sf, nodes),
-  integer(1)
-)
+# Keep usable road classes (broad, to avoid disconnects)
+if ("highway" %in% names(roads_sf)) {
+  roads_sf <- roads_sf %>%
+    dplyr::mutate(highway = as.character(.data$highway)) %>%
+    dplyr::filter(.data$highway %in% highway_keep)
+}
 
-# robust skim: compute on unique valid snapped nodes then expand to tract x tract
-geo <- centroids$GEOID
-nid <- as.character(centroids$node_id)
-valid <- !is.na(nid) & nid %in% V(g_ig)$name
-u_nodes <- unique(nid[valid])
+roads_sf <- sf::st_make_valid(roads_sf) %>% sf::st_transform(4326)
+if (nrow(roads_sf) == 0) stop("No roads after clip/filter.")
 
-D <- igraph::distances(
-  g_ig,
-  v  = u_nodes,
-  to = u_nodes,
-  weights = E(g_ig)$t0_min,
-  mode = "out"
-)
-D[is.infinite(D)] <- NA_real_
+# Build properly noded graph (THIS is the key change)
+# weight_streetnet returns a data.frame edge list with from_id/to_id + weights
+g <- dodgr::weight_streetnet(roads_sf, wt_profile = "motorcar")
 
-skim <- matrix(NA_real_, nrow = length(geo), ncol = length(geo),
-               dimnames = list(geo, geo))
-idx <- match(nid[valid], u_nodes)
-skim[valid, valid] <- D[idx, idx]
-skim[skim > skim_max_minutes] <- NA_real_
+# Ensure we have basic fields
+# "time" is typically seconds; "d" is meters; "w" is default weight (often time)
+if (!all(c("from_id","to_id","d","time") %in% names(g))) {
+  stop("dodgr graph missing expected columns. Inspect names(g).")
+}
+
+# Add lane/capacity defaults
+# Some OSM tags may appear as "lanes" and "highway" in g; if absent, use NA and default.
+g$highway <- if ("highway" %in% names(g)) as.character(g$highway) else NA_character_
+g$lanes   <- if ("lanes" %in% names(g)) as.character(g$lanes) else NA_character_
+
+lanes_num <- dplyr::coalesce(parse_num(g$lanes), lanes_default(g$highway %||% "road"))
+cap_vph   <- lanes_num * cap_per_lane_vph(g$highway %||% "road")
+
+g$lanes_num <- lanes_num
+g$cap_vph   <- cap_vph
+
+# Free-flow time in minutes (t0)
+g$t0_min <- as.numeric(g$time) / 60
+g$t0_min[!is.finite(g$t0_min) | g$t0_min <= 0] <- NA_real_
+
+# Drop edges with bad weights
+g <- g[is.finite(g$t0_min) & g$t0_min > 0, ]
+if (nrow(g) == 0) stop("All edges removed after filtering invalid travel times.")
+
+# We'll store the current congested time in minutes in g$w (the weight used by dodgr)
+g$w <- g$t0_min
 
 # ============================================================
-# 5) TRIP DISTRIBUTION (gravity)
+# 4) Snap tract centroids to dodgr graph vertices + initial skim
 # ============================================================
 
-G <- as.data.table(skim, keep.rownames = "i")
+# dodgr needs points as a matrix (lon/lat) or sf points in 4326.
+centroids_ll <- centroids_sf %>% sf::st_transform(4326)
+cent_xy <- sf::st_coordinates(centroids_ll) # lon, lat
+
+# Match each centroid to nearest dodgr vertex
+# Returns vertex IDs (character) in same order as points
+v_match <- dodgr::match_pts_to_graph(g, pts = cent_xy)
+
+# If match_pts_to_graph returns a data.frame in your version, normalize:
+if (is.data.frame(v_match)) {
+  # common columns are "vertex_id" or "id"
+  if ("vertex_id" %in% names(v_match)) v_match <- v_match$vertex_id
+  else if ("id" %in% names(v_match)) v_match <- v_match$id
+  else v_match <- v_match[[1]]
+}
+
+taz_nodes <- data.frame(
+  GEOID = centroids_ll$GEOID,
+  v = as.character(v_match),
+  stringsAsFactors = FALSE
+)
+
+# Remove NAs (should be rare)
+taz_nodes <- taz_nodes[!is.na(taz_nodes$v) & nzchar(taz_nodes$v), ]
+if (nrow(taz_nodes) == 0) stop("No centroids matched to the road graph. Check CRS and graph build.")
+
+# Helper to build skim matrix (minutes) for current g$w
+build_skim <- function(g, taz_nodes, skim_max_minutes) {
+  verts <- taz_nodes$v
+  D <- dodgr::dodgr_dists(g, from = verts, to = verts) # returns matrix
+  D <- as.matrix(D)
+  D[!is.finite(D)] <- NA_real_
+  D[D > skim_max_minutes] <- NA_real_
+  dimnames(D) <- list(taz_nodes$GEOID, taz_nodes$GEOID)
+  D
+}
+
+skim <- build_skim(g, taz_nodes, skim_max_minutes)
+
+# ============================================================
+# 5) Trip distribution (gravity)
+# ============================================================
+
+G <- data.table::as.data.table(skim, keep.rownames = "i")
 G <- data.table::melt(G, id.vars = "i", variable.name = "j", value.name = "cmin", na.rm = TRUE)
 
-taz_dt <- as.data.table(taz[, c("GEOID", "P", "A")])
+taz_dt <- data.table::as.data.table(taz[, c("GEOID","P","A")])
 data.table::setnames(taz_dt, "GEOID", "i")
 G <- merge(G, taz_dt, by = "i", all.x = TRUE)
 
-taz_dt_j <- copy(taz_dt)
-data.table::setnames(taz_dt_j, c("i", "P", "A"), c("j", "Pj", "Aj"))
+taz_dt_j <- data.table::copy(taz_dt)
+data.table::setnames(taz_dt_j, c("i","P","A"), c("j","Pj","Aj"))
 G <- merge(G, taz_dt_j[, .(j, Aj)], by = "j", all.x = TRUE)
 
 G[, f := exp(-lambda * cmin)]
@@ -340,88 +311,84 @@ G[, numer := Aj * f]
 G[, denom := sum(numer, na.rm = TRUE), by = i]
 G[, Tij := data.table::fifelse(denom > 0, P * numer / denom, 0)]
 
-# OD list with node ids
-od <- G[Tij > 0, .(
-  i, j,
-  from_node = centroids$node_id[match(i, centroids$GEOID)],
-  to_node   = centroids$node_id[match(j, centroids$GEOID)],
-  q = Tij
-)]
-od <- od[!is.na(from_node) & !is.na(to_node) & from_node != to_node]
-od <- od[as.character(from_node) %in% V(g_ig)$name & as.character(to_node) %in% V(g_ig)$name]
+od <- G[Tij > 0, .(i, j, q = Tij)]
+if (nrow(od) == 0) stop("OD table is empty after gravity. Likely skim is too sparse (disconnected or skim_max too low).")
+
+# Map OD GEOIDs to dodgr vertex IDs
+taz_v <- data.table::as.data.table(taz_nodes)
+data.table::setkey(taz_v, GEOID)
+
+od <- merge(od, taz_v, by.x = "i", by.y = "GEOID", all.x = TRUE)
+data.table::setnames(od, "v", "from_v")
+od <- merge(od, taz_v, by.x = "j", by.y = "GEOID", all.x = TRUE)
+data.table::setnames(od, "v", "to_v")
+od <- od[!is.na(from_v) & !is.na(to_v) & from_v != to_v]
+
+if (nrow(od) == 0) stop("OD table became empty after mapping to graph vertices.")
+
+# Convert to matrix for dodgr flow routines
+# dodgr wants an OD matrix with row/col names = vertex ids
+make_od_mat <- function(od_dt) {
+  verts <- sort(unique(c(od_dt$from_v, od_dt$to_v)))
+  M <- matrix(0, nrow = length(verts), ncol = length(verts),
+              dimnames = list(verts, verts))
+  idx_i <- match(od_dt$from_v, verts)
+  idx_j <- match(od_dt$to_v, verts)
+  for (k in seq_len(nrow(od_dt))) {
+    M[idx_i[k], idx_j[k]] <- M[idx_i[k], idx_j[k]] + od_dt$q[k]
+  }
+  M
+}
+
+ODmat <- make_od_mat(od)
 
 # ============================================================
-# 6) STOCHASTIC ASSIGNMENT (NOT all-or-nothing)
-#    Positive stochasticity: multiplicative lognormal noise on edge times
-#    MSA averaging + BPR updating
+# 6) Assignment: dispersed (not all-or-nothing) + MSA + BPR
 # ============================================================
 
-v <- rep(0, nrow(edges_dir))
-t_cur <- edges_dir$t0_min
+# Initialize volumes on edges
+g$vol <- 0
+t_cur <- g$t0_min
+
+# Assignment function:
+# - dodgr_flows_disperse spreads flow across alternatives (stochastic/dispersed)
+# - It returns a graph-like data.frame with a "flow" column in most versions.
+assign_disperse <- function(g, ODmat, dispersion) {
+  # make sure g$w exists
+  g$w <- as.numeric(g$w)
+  g$w[!is.finite(g$w) | g$w <= 0] <- 1e-6
+  
+  out <- dodgr::dodgr_flows_disperse(g, ODmat, dispersion = dispersion)
+  
+  # normalize return: we want a numeric vector of edge flows aligned to g rows
+  if (is.data.frame(out) && "flow" %in% names(out)) {
+    return(out$flow)
+  }
+  
+  # Some versions return a numeric vector already:
+  if (is.numeric(out) && length(out) == nrow(g)) return(out)
+  
+  stop("Unexpected return from dodgr_flows_disperse(). Inspect str(out).")
+}
 
 for (it in seq_len(msa_iters)) {
   
-  # update current edge times on igraph
-  E(g_ig)$time <- t_cur
+  # set weights to current congested travel time (minutes)
+  g$w <- t_cur
   
-  v_new <- rep(0, nrow(edges_dir))
+  # stochastic/dispersed assignment (NOT AON)
+  v_new <- assign_disperse(g, ODmat, dispersion = dispersion)
   
-  # lognormal noise spread: higher theta => less randomness
-  sd_ln <- 1 / pmax(theta, 1e-9)
-  
-  for (r in seq_len(nrow(od))) {
-    o <- as.character(od$from_node[r])
-    d <- as.character(od$to_node[r])
-    q <- od$q[r]
-    
-    path_counts <- list()
-    
-    for (m in seq_len(mc_draws)) {
-      # multiplicative positive noise => weights stay > 0 (no negative cycles)
-      w <- E(g_ig)$time * exp(stats::rnorm(igraph::ecount(g_ig), mean = 0, sd = sd_ln))
-      w <- pmax(w, min_weight_min)
-      
-      sp <- igraph::shortest_paths(g_ig, from = o, to = d, weights = w)$vpath[[1]]
-      if (length(sp) < 2) next
-      
-      key <- paste(as.integer(sp), collapse = "-")
-      path_counts[[key]] <- (path_counts[[key]] %||% 0L) + 1L
-    }
-    
-    if (length(path_counts) == 0) next
-    
-    keys <- names(path_counts)
-    counts <- as.numeric(unlist(path_counts))
-    shares <- counts / sum(counts)
-    
-    for (k in seq_along(keys)) {
-      flow_k <- q * shares[k]
-      pnodes <- as.integer(strsplit(keys[k], "-", fixed = TRUE)[[1]])
-      
-      for (s in seq_len(length(pnodes) - 1)) {
-        a <- pnodes[s]
-        b <- pnodes[s + 1]
-        
-        e <- edge_key[list(a, b), eidx]  # should be length 1 after dedupe, but keep robust
-        if (length(e) > 0 && !all(is.na(e))) {
-          e <- e[!is.na(e)]
-          v_new[e] <- v_new[e] + flow_k
-        }
-      }
-    }
-  }
-  
-  # MSA update
+  # MSA averaging
   step <- 1 / it
-  v <- v + step * (v_new - v)
+  g$vol <- g$vol + step * (v_new - g$vol)
   
   # BPR update
-  t_cur <- bpr_time(edges_dir$t0_min, v, edges_dir$cap_vph, bpr_alpha, bpr_beta)
+  t_cur <- bpr_time(g$t0_min, g$vol, g$cap_vph, bpr_alpha, bpr_beta)
   
-  # ---- REQUIRED: print completed iteration ----
-  cat(sprintf(
-    "Completed assignment iteration %02d/%02d | total flow %.0f | mean time %.2f min | nonzero links %.3f\n",
-    it, msa_iters, sum(v), mean(t_cur), mean(v > 0)
+  message(sprintf(
+    "Iter %02d | total flow %.0f | mean time %.2f min | nonzero links %.3f",
+    it, sum(g$vol, na.rm = TRUE), mean(t_cur, na.rm = TRUE), mean(g$vol > 0, na.rm = TRUE)
   ))
 }
 
@@ -429,192 +396,20 @@ for (it in seq_len(msa_iters)) {
 # OUTPUTS
 # ============================================================
 
-link_results <- edges_dir %>%
-  dplyr::mutate(
-    volume   = v,
-    time_min = t_cur,
-    vc       = volume / pmax(cap_vph, 1e-6)
-  )
+taz_out <- taz %>% dplyr::select(GEOID, NAME, households, jobs, P, A)
 
-taz_out <- taz %>%
-  dplyr::select(GEOID, NAME, households, jobs, P, A)
+link_results <- g %>%
+  dplyr::mutate(
+    time_min = t_cur,
+    vc = vol / pmax(cap_vph, 1e-6)
+  ) %>%
+  dplyr::select(from_id, to_id, highway, d, t0_min, cap_vph, lanes_num, vol, time_min, vc)
+
+cat("\n--- SUMMARY ---\n")
+cat("TAZ:", nrow(taz_out), "\n")
+cat("Edges:", nrow(link_results), "\n")
+cat("Total assigned flow:", sum(link_results$vol, na.rm = TRUE), "\n")
+cat("Nonzero edges:", sum(link_results$vol > 0, na.rm = TRUE), "\n")
 
 print(head(taz_out))
 print(head(link_results))
-
-# write.csv(taz_out, "taz_inputs.csv", row.names = FALSE)
-# write.csv(link_results, "assigned_links.csv", row.names = FALSE)
-
-
-
-# ============================================================
-# MAP: modeled speed + volume per link (leaflet)
-# Requires objects already in your workspace:
-#   edges_dir, link_results, nodes, speed_kmh_default()
-# ============================================================
-
-library(sf)
-library(dplyr)
-library(leaflet)
-
-# 1) Join results to edge table (ensure row alignment)
-edges_out <- edges_dir %>%
-  mutate(edge_id = row_number()) %>%
-  left_join(
-    link_results %>% mutate(edge_id = row_number()),
-    by = "edge_id",
-    suffix = c("", "_res")
-  )
-
-# 2) Attach node coordinates for from/to
-nodes_tbl <- nodes %>% select(node_id, Xr, Yr)
-
-edges_out <- edges_out %>%
-  left_join(nodes_tbl, by = c("from" = "node_id")) %>%
-  rename(x_from = Xr, y_from = Yr) %>%
-  left_join(nodes_tbl, by = c("to" = "node_id")) %>%
-  rename(x_to = Xr, y_to = Yr)
-
-# 3) Build LINESTRING geometries (in EPSG:3857 because nodes are 3857)
-make_linestring <- function(x1, y1, x2, y2) {
-  st_linestring(matrix(c(x1, y1, x2, y2), ncol = 2, byrow = TRUE))
-}
-
-geom <- mapply(
-  make_linestring,
-  edges_out$x_from, edges_out$y_from,
-  edges_out$x_to,   edges_out$y_to,
-  SIMPLIFY = FALSE
-)
-
-links_sf <- st_sf(
-  edges_out %>%
-    # 4) Compute modeled speed (km/h)
-    # We don't have true link length after deduping, so compute speed by scaling
-    # assumed free-flow speed by the congestion factor (t0/time).
-    mutate(
-      ff_speed_kmh = speed_kmh_default(highway),
-      speed_kmh_model = ff_speed_kmh * pmin(1, t0_min / pmax(time_min, 1e-6))
-    ) %>%
-    # keep useful fields
-    select(from, to, highway, t0_min, time_min, speed_kmh_model, volume, vc),
-  geometry = st_sfc(geom, crs = 3857)
-) %>%
-  st_transform(4326)
-
-# 5) Leaflet map with 2 toggle layers
-pal_speed <- colorNumeric("viridis", domain = links_sf$speed_kmh_model, na.color = "#00000000")
-pal_vol   <- colorNumeric("magma",   domain = links_sf$volume,          na.color = "#00000000")
-
-lbl <- sprintf(
-  "<b>%s</b><br/>Vol: %.1f<br/>Speed: %.1f km/h<br/>t0: %.2f min<br/>t: %.2f min<br/>v/c: %.2f",
-  links_sf$highway,
-  links_sf$volume,
-  links_sf$speed_kmh_model,
-  links_sf$t0_min,
-  links_sf$time_min,
-  links_sf$vc
-) %>% lapply(htmltools::HTML)
-
-leaflet(options = leafletOptions(preferCanvas = TRUE)) %>%
-  addProviderTiles("CartoDB.Positron") %>%
-  addPolylines(
-    data = links_sf,
-    color = ~pal_speed(speed_kmh_model),
-    weight = 3,
-    opacity = 0.9,
-    label = lbl,
-    group = "Modeled speed (km/h)"
-  ) %>%
-  addPolylines(
-    data = links_sf,
-    color = ~pal_vol(volume),
-    weight = 3,
-    opacity = 0.9,
-    label = lbl,
-    group = "Volume"
-  ) %>%
-  addLayersControl(
-    overlayGroups = c("Modeled speed (km/h)", "Volume"),
-    options = layersControlOptions(collapsed = FALSE)
-  ) %>%
-  addLegend(
-    position = "bottomright",
-    pal = pal_speed,
-    values = links_sf$speed_kmh_model,
-    title = "Modeled speed (km/h)",
-    group = "Modeled speed (km/h)"
-  ) %>%
-  addLegend(
-    position = "bottomleft",
-    pal = pal_vol,
-    values = links_sf$volume,
-    title = "Volume",
-    group = "Volume"
-  )
-
-# ============================================================
-# MAP: TAZ (tract) productions and attractions (leaflet)
-# Requires: tracts_sf (sf), taz (df with GEOID, P, A)
-# ============================================================
-
-library(sf)
-library(dplyr)
-library(leaflet)
-
-taz_map <- tracts_sf %>%
-  left_join(taz %>% select(GEOID, P, A), by = "GEOID") %>%
-  mutate(
-    P = coalesce(P, 0),
-    A = coalesce(A, 0)
-  ) %>%
-  st_transform(4326)
-
-palP <- colorNumeric("viridis", domain = taz_map$P, na.color = "#00000000")
-palA <- colorNumeric("magma",   domain = taz_map$A, na.color = "#00000000")
-
-lbl <- sprintf(
-  "<b>Tract %s</b><br/>P (Productions): %.1f<br/>A (Attractions): %.1f",
-  taz_map$GEOID, taz_map$P, taz_map$A
-) %>% lapply(htmltools::HTML)
-
-leaflet(options = leafletOptions(preferCanvas = TRUE)) %>%
-  addProviderTiles("CartoDB.Positron") %>%
-  addPolygons(
-    data = taz_map,
-    fillColor = ~palP(P),
-    fillOpacity = 0.7,
-    color = "#333333",
-    weight = 0.5,
-    opacity = 0.7,
-    label = lbl,
-    group = "Productions (P)"
-  ) %>%
-  addPolygons(
-    data = taz_map,
-    fillColor = ~palA(A),
-    fillOpacity = 0.7,
-    color = "#333333",
-    weight = 0.5,
-    opacity = 0.7,
-    label = lbl,
-    group = "Attractions (A)"
-  ) %>%
-  addLayersControl(
-    overlayGroups = c("Productions (P)", "Attractions (A)"),
-    options = layersControlOptions(collapsed = FALSE)
-  ) %>%
-  addLegend(
-    position = "bottomright",
-    pal = palP,
-    values = taz_map$P,
-    title = "Productions (P)",
-    group = "Productions (P)"
-  ) %>%
-  addLegend(
-    position = "bottomleft",
-    pal = palA,
-    values = taz_map$A,
-    title = "Attractions (A)",
-    group = "Attractions (A)"
-  )
